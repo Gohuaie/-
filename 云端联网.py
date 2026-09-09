@@ -6,6 +6,7 @@ import os
 import secrets
 import string
 import time
+import unicodedata
 from http import HTTPStatus
 from pathlib import Path
 from urllib import error as urllib_error
@@ -36,6 +37,7 @@ WECHAT_API_BASE = "https://api.weixin.qq.com"
 WECHAT_TOKEN_CACHE = {"value": "", "expires_at": 0.0}
 WECHAT_TOKEN_LOCK = asyncio.Lock()
 BACKGROUND_TASKS = set()
+CONTENT_FILTER_VERSION = "2026-09-09-shape-v2"
 DEFAULT_FORBIDDEN_WORDS = {
     "傻逼", "操你妈", "草你妈", "妈的", "去死", "色情", "赌博", "毒品",
     "加微信", "微信号", "qq群", "代充", "fuck", "shit",
@@ -61,12 +63,45 @@ def load_forbidden_words():
 FORBIDDEN_WORDS = load_forbidden_words()
 TRIE_END = object()
 
+# 将常见异体、形近、拆换字统一到同一个检测字符。这里只作为本地第一道防线，
+# 微信官方内容安全 API 仍会使用未经替换的原文进行最终审核。
+CONFUSABLE_GROUPS = (
+    "习習刁羽翌", "近進进迸", "平蘋苹坪評评萍泙", "政證证鄭郑正", "治冶製制", "黨党擋挡檔档襠裆",
+    "操艹草槽曹", "媽妈碼码馬马瑪玛", "傻沙煞", "逼比屄", "色澀涩瑟", "賭赌睹堵",
+    "毒獨独讀读", "微薇威", "信芯訫", "群裙", "法琺珐", "輪轮倫伦論论",
+    "功攻", "共供", "產产鏟铲", "黃黄簧凰", "網网罔", "加伽茄", "死亖",
+)
+CONFUSABLE_CHAR_MAP = {
+    character: group[0]
+    for group in CONFUSABLE_GROUPS
+    for character in group
+}
+# 常见拉丁字母/数字同形替换。NFKC 会先统一全角字符。
+CONFUSABLE_CHAR_MAP.update({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
+
+
+def normalize_for_match(value):
+    """返回用于匹配的字符及其在原文中的位置，忽略空白、标点、零宽字符。"""
+    normalized_characters = []
+    original_indexes = []
+    for original_index, original_character in enumerate(str(value or "")):
+        for character in unicodedata.normalize("NFKC", original_character).lower():
+            category = unicodedata.category(character)
+            if category[0] in {"P", "Z", "C", "M"}:
+                continue
+            normalized_characters.append(CONFUSABLE_CHAR_MAP.get(character, character))
+            original_indexes.append(original_index)
+    return normalized_characters, original_indexes
+
 
 def build_forbidden_trie(words):
     root = {}
     for word in words:
+        normalized_word, _ = normalize_for_match(word)
+        if not normalized_word:
+            continue
         node = root
-        for character in word.lower():
+        for character in normalized_word:
             node = node.setdefault(character, {})
         node[TRIE_END] = True
     return root
@@ -246,15 +281,18 @@ def clean_text(value, limit):
 
 
 def mask_forbidden_text(value):
-    characters = list(str(value))
+    original = str(value or "")
+    characters = list(original)
+    normalized, original_indexes = normalize_for_match(original)
+    masked_indexes = set()
     changed = False
     start = 0
-    while start < len(characters):
+    while start < len(normalized):
         node = FORBIDDEN_TRIE
         cursor = start
         longest_end = None
-        while cursor < len(characters):
-            node = node.get(characters[cursor].lower())
+        while cursor < len(normalized):
+            node = node.get(normalized[cursor])
             if node is None:
                 break
             cursor += 1
@@ -263,9 +301,13 @@ def mask_forbidden_text(value):
         if longest_end is None:
             start += 1
             continue
-        characters[start:longest_end] = ["*"] * (longest_end - start)
+        original_start = original_indexes[start]
+        original_end = original_indexes[longest_end - 1]
+        masked_indexes.update(range(original_start, original_end + 1))
         changed = True
         start = longest_end
+    for index in masked_indexes:
+        characters[index] = "*"
     return "".join(characters), changed
 
 
@@ -519,11 +561,11 @@ async def process_chat(websocket, client, room_id, message, message_id):
         if not room or CLIENTS.get(websocket) is not client or client.get("room_id") != room_id:
             return
 
-        # 本地词库先屏蔽，微信官方安全检测仍为最终发布门槛。
-        message, filtered = mask_forbidden_text(message)
+        # 微信必须审核未经星号替换的原文，否则本地屏蔽会遮挡官方模型需要识别的上下文。
+        original_message = message
         try:
             approved, reason = await asyncio.wait_for(
-                check_wechat_text(message, client, scene=2),
+                check_wechat_text(original_message, client, scene=2),
                 timeout=CHAT_SECURITY_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
@@ -537,6 +579,7 @@ async def process_chat(websocket, client, room_id, message, message_id):
                 websocket,
                 {"type": "content_rejected", "scope": "chat", "msg": reason, "message_id": message_id},
             )
+        message, filtered = mask_forbidden_text(original_message)
         if filtered:
             await safe_send(
                 websocket,
@@ -978,6 +1021,8 @@ async def health_check(path, request_headers):
                 "wechat_credentials_configured": bool(WECHAT_APPID and WECHAT_APPSECRET),
                 "fail_closed": WECHAT_SECURITY_FAIL_CLOSED,
                 "forbidden_words": len(FORBIDDEN_WORDS),
+                "content_filter_version": CONTENT_FILTER_VERSION,
+                "confusable_characters": len(CONFUSABLE_CHAR_MAP),
             },
             ensure_ascii=False,
         ).encode("utf-8")
